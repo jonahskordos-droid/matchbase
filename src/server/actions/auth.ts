@@ -270,7 +270,12 @@ async function checkAbn(v: { abn?: string; organisation?: string; tradingName?: 
   const typed = { organisation: v.organisation ?? "", tradingName: v.tradingName };
   const view = toCheckView(lookup, typed);
   if (dataMode() === "supabase") {
-    view.heldElsewhere = await getHiringRepo().abnHeldByVerifiedOrganisation(view.abn);
+    try {
+      view.heldElsewhere = await getHiringRepo().abnHeldByVerifiedOrganisation(view.abn);
+    } catch (err) {
+      if (!isStorageError(err)) throw err;
+      return { error: "We couldn't check that ABN right now. Please try again in a moment." };
+    }
   } else {
     view.heldElsewhere = abnHeldByVerifiedOrganisation(db().organisations, view.abn);
   }

@@ -27,7 +27,7 @@ import {
   mapJobRow,
   mapTalentPoolRow,
 } from "@/lib/hiring/hiring-map";
-import { userClient } from "@/server/supabase/clients";
+import { serviceClient, userClient } from "@/server/supabase/clients";
 import { StorageError } from "./errors";
 import type { HiringRepo } from "./hiring-repo";
 
@@ -561,7 +561,9 @@ export function createSupabaseHiringRepo(): HiringRepo {
     },
 
     async abnHeldByVerifiedOrganisation(abn, exceptOrgId) {
-      const sb = await client();
+      // Signup runs signed out. The anon role cannot read organisations, so this
+      // existence check uses the service role and returns only a boolean.
+      const sb = serviceClient();
       let q = sb
         .from("organisations")
         .select("id")
