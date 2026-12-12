@@ -7,7 +7,7 @@ import type { AbnLookup, AbrRecord } from "@/lib/abn/types";
 import type { Organisation } from "@/lib/domain/types";
 import { employerSignup as signup, type FormState } from "@/server/actions/auth";
 import { setAbrClientForTests, type AbrClient } from "@/server/abr/client";
-import { __resetSignupCodesForTests } from "@/server/auth/signup-code";
+import { __lastSignupCodeForTests, __resetSignupCodesForTests } from "@/server/auth/signup-code";
 import { db } from "@/server/demo/store";
 
 vi.mock("next/headers", () => ({
@@ -73,7 +73,7 @@ describe("employer trust — fake claim cannot lock a company (Scenarios A–C)"
   async function create(emailPrefix: string) {
     const email = `${emailPrefix}-${++n}@gmail.com`;
     const issued = await signup(undefined, form({ email, intent: "code" }));
-    const code = issued?.verification?.demoCode ?? "";
+    const code = __lastSignupCodeForTests(email) ?? "";
     const result = await signup(
       issued,
       form({

@@ -1,6 +1,6 @@
 "use client";
 
-import { startTransition, useActionState, useState } from "react";
+import { startTransition, useActionState, useEffect, useState } from "react";
 import { useFormStatus } from "react-dom";
 import Link from "next/link";
 import { CircleAlert } from "lucide-react";
@@ -30,10 +30,10 @@ export function SignupForm({
   const [verificationCode, setVerificationCode] = useState("");
   const [clientFieldErrors, setClientFieldErrors] = useState<Record<string, string>>({});
   const [dismissedFields, setDismissedFields] = useState<string[]>([]);
-  const [demoDelivery, setDemoDelivery] = useState<{ email: string; code: string } | null>(null);
-  const incomingDelivery = state?.verification?.demoCode ? { email: state.verification.email, code: state.verification.demoCode } : null;
-  if (incomingDelivery && (demoDelivery?.email !== incomingDelivery.email || demoDelivery.code !== incomingDelivery.code)) {
-    setDemoDelivery(incomingDelivery);
+  const [sentAt, setSentAt] = useState<number | undefined>();
+  const incomingAt = state?.verification?.resendAvailableAt;
+  if (incomingAt && incomingAt !== sentAt) {
+    setSentAt(incomingAt);
     setVerificationCode("");
   }
 
@@ -41,7 +41,8 @@ export function SignupForm({
 
   const normalizedEmail = email.trim().toLowerCase();
   const onVerifyStep = Boolean(state?.verification && state.verification.email === normalizedEmail);
-  const issuedCode = onVerifyStep ? (state?.verification?.demoCode ?? (demoDelivery?.email === normalizedEmail ? demoDelivery.code : undefined)) : undefined;
+  const resendAvailableAt = onVerifyStep ? state?.verification?.resendAvailableAt : undefined;
+  const resendWait = useResendCountdown(resendAvailableAt);
 
   const employer = type === "employer";
   const abnReady = !employer || biz.ready;
@@ -174,16 +175,9 @@ export function SignupForm({
       </Field>
       {onVerifyStep ? (
         <>
-          {issuedCode ? (
-            <div role="status" aria-live="polite">
-              <p className="text-sm text-muted-foreground">
-                Email is not configured, so this code was not emailed. Verification code{" "}
-                <span className="font-mono text-sm font-semibold tracking-[0.18em] text-foreground">{issuedCode}</span>
-              </p>
-            </div>
-          ) : (
-            <p className="text-xs text-muted-foreground">Enter the 6-digit verification code for this email.</p>
-          )}
+          <p role="status" className="text-sm text-muted-foreground">
+            We sent a 6-digit code to <span className="font-medium text-foreground">{state?.verification?.email}</span>. It expires in 10 minutes.
+          </p>
           <Field label="Verification code" htmlFor="verificationCode" error={fe.verificationCode} required>
             <Input
               id="verificationCode"
@@ -241,10 +235,22 @@ export function SignupForm({
         canContinue={canContinue}
         canCreate={canCreate}
         needAbn={employer && !biz.ready}
+        resendWait={resendWait}
       />
       {type === "candidate" ? <p className="text-center text-xs text-muted-foreground">Your profile stays private until you choose to make it discoverable.</p> : null}
     </form>
   );
+}
+
+function useResendCountdown(availableAt?: number) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!availableAt || availableAt <= Date.now()) return;
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [availableAt]);
+  if (!availableAt) return 0;
+  return Math.max(0, Math.ceil((availableAt - now) / 1000));
 }
 
 function SignupButtons({
@@ -254,6 +260,7 @@ function SignupButtons({
   canContinue,
   canCreate,
   needAbn,
+  resendWait,
 }: {
   onVerifyStep: boolean;
   accountLabel: string;
@@ -261,6 +268,7 @@ function SignupButtons({
   canContinue: boolean;
   canCreate: boolean;
   needAbn: boolean;
+  resendWait: number;
 }) {
   const status = useFormStatus();
   const busy = pending || status.pending;
@@ -280,8 +288,8 @@ function SignupButtons({
       <Button type="submit" name="intent" value="create" className="w-full" disabled={busy || !canCreate}>
         {busy && intent === "create" ? "Creating account…" : accountLabel}
       </Button>
-      <Button type="submit" name="intent" value="code" variant="secondary" className="w-full" disabled={busy}>
-        {busy && intent === "code" ? "Sending code…" : "Send a new code"}
+      <Button type="submit" name="intent" value="code" variant="secondary" className="w-full" disabled={busy || resendWait > 0}>
+        {busy && intent === "code" ? "Sending code…" : resendWait > 0 ? `Send a new code in ${resendWait}s` : "Send a new code"}
       </Button>
       {needAbn ? <p className="text-center text-xs text-muted-foreground">Verify your ABN and confirm the matching name before creating your account.</p> : null}
     </div>

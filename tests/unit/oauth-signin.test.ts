@@ -7,6 +7,7 @@ import { setMyPasscode } from "@/server/actions/passcode";
 import { OAUTH_SIGNUP_COOKIE, SESSION_COOKIE } from "@/server/auth/cookie-name";
 import { passwordlessConfirmation, resolveOAuthUser } from "@/server/auth/oauth-accounts";
 import { appleNameFromForm, authorizationUrl, newHandshake, OAuthError, safeNextPath, seal, unseal, verifyIdToken, type VerifiedProfile } from "@/server/auth/oidc";
+import { __lastSignupCodeForTests } from "@/server/auth/signup-code";
 import { decodeSession, encodeSession, signedInRecently } from "@/server/auth/session";
 import { db } from "@/server/demo/store";
 import type { DemoState } from "@/server/demo/state";
@@ -282,7 +283,8 @@ describe("finishing a Google/Apple signup", () => {
     expect((await completeCandidateOAuthSignup(undefined, completeForm({ ...base, intent: "create", email: "" })))?.fieldErrors?.email).toBe("Enter a valid email address");
     const sent = await completeCandidateOAuthSignup(undefined, completeForm({ ...base, intent: "code", email: "Noor.Hidden@example.com" }));
     expect(sent).toMatchObject({ verification: { email: "noor.hidden@example.com" }, existingAccount: false });
-    const code = sent!.verification!.demoCode!;
+    const code = __lastSignupCodeForTests("noor.hidden@example.com")!;
+    expect(sent?.verification).not.toHaveProperty("demoCode");
 
     const wrong = await completeCandidateOAuthSignup(undefined, completeForm({ ...base, intent: "create", email: "noor.hidden@example.com", verificationCode: code === "000000" ? "111111" : "000000" }));
     expect(wrong?.fieldErrors?.verificationCode).toBeTruthy();
@@ -300,7 +302,7 @@ describe("finishing a Google/Apple signup", () => {
 
     const maya = db().users.find((u) => u.email === "maya@northwind.demo")!;
     // Org members enter via product home (/app/hiring); legacy /employer redirects still resolve there.
-    await expect(completeCandidateOAuthSignup(undefined, completeForm({ intent: "link", email: "maya@northwind.demo", verificationCode: sent!.verification!.demoCode! }))).rejects.toThrow(
+    await expect(completeCandidateOAuthSignup(undefined, completeForm({ intent: "link", email: "maya@northwind.demo", verificationCode: __lastSignupCodeForTests("maya@northwind.demo")! }))).rejects.toThrow(
       /^redirect:\/(app\/hiring|employer)/,
     );
     expect(db().authIdentities?.find((i) => i.subject === "g-unverified-maya")?.userId).toBe(maya.id);

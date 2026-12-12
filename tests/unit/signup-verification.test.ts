@@ -1,14 +1,24 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+const cookieJar = vi.hoisted(() => new Map<string, string>());
 import { readSignupFields, toFieldErrors } from "@/lib/signup-validation";
 import { setAbrClientForTests } from "@/server/abr/client";
 import { candidateSignup, employerSignup as signup } from "@/server/actions/auth";
 import { verifyPassword } from "@/server/auth/password";
-import { __resetSignupCodesForTests, consumeSignupCode, formatSignupCode, issueSignupCode } from "@/server/auth/signup-code";
+import { __lastSignupCodeForTests, __resetSignupCodesForTests, consumeSignupCode, formatSignupCode, issueSignupCode, signupCodeResendWait } from "@/server/auth/signup-code";
 import { db } from "@/server/demo/store";
 
 vi.mock("next/headers", () => ({
   headers: async () => ({ get: () => null }),
-  cookies: async () => ({ set: () => {}, get: () => undefined, delete: () => {} }),
+  cookies: async () => ({
+    set: (name: string, value: string) => {
+      cookieJar.set(name, value);
+    },
+    get: (name: string) => (cookieJar.has(name) ? { value: cookieJar.get(name) } : undefined),
+    delete: (name: string) => {
+      cookieJar.delete(name);
+    },
+  }),
 }));
 
 vi.mock("next/navigation", () => ({
@@ -106,6 +116,16 @@ describe("signup verification codes", () => {
     expect(consumeSignupCode("person@example.com", code)).toBe("missing");
   });
 
+  it("waits before a replacement code, then invalidates the previous one", () => {
+    const first = issueSignupCode("person@example.com");
+    expect(signupCodeResendWait("person@example.com")).toBe(60_000);
+    vi.setSystemTime(new Date("2026-10-13T00:01:01Z"));
+    expect(signupCodeResendWait("person@example.com")).toBe(0);
+    const second = issueSignupCode("person@example.com");
+    expect(consumeSignupCode("person@example.com", first)).toBe("mismatch");
+    expect(consumeSignupCode("person@example.com", second)).toBe("ok");
+  });
+
   it("does not log the code", () => {
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
     const info = vi.spyOn(console, "info").mockImplementation(() => {});
@@ -157,8 +177,11 @@ describe("signup action", () => {
 
   it("rejects a wrong code and creates an account only for the matching code", async () => {
     const issued = await signup(undefined, form({ intent: "code" }));
-    const code = issued?.verification?.demoCode ?? "";
+    const code = __lastSignupCodeForTests(email) ?? "";
     expect(code).toMatch(/^\d{6}$/);
+    expect(issued?.verification).toMatchObject({ email });
+    expect(issued?.verification).not.toHaveProperty("demoCode");
+    expect(JSON.stringify(issued)).not.toContain(code);
     expect(db().users.some((u) => u.email === email)).toBe(false);
 
     const wrong = await signup(issued, form({ intent: "create", verificationCode: code === "000000" ? "111111" : "000000" }));
@@ -184,11 +207,25 @@ describe("signup action", () => {
   it("signs people up on the job seeker site as job seekers, whatever account type the form sends", async () => {
     const seeker = "seeker-site-signup@example.com";
     const issued = await candidateSignup(undefined, signupForm({ email: seeker, intent: "code" }));
-    const code = issued?.verification?.demoCode ?? "";
+    const code = __lastSignupCodeForTests(seeker) ?? "";
+    expect(JSON.stringify(issued)).not.toContain(code);
     await expect(candidateSignup(issued, signupForm({ email: seeker, intent: "create", verificationCode: code }))).rejects.toThrow("redirect:/candidate");
 
     const user = db().users.find((u) => u.email === seeker)!;
     expect(db().candidates.some((c) => c.userId === user.id)).toBe(true);
     expect(db().members.some((m) => m.userId === user.id)).toBe(false);
+  });
+
+  it("refuses another code until the countdown ends, and still accepts the first code from the cookie", async () => {
+    const resent = "resend-cookie@example.com";
+    const issued = await signup(undefined, form({ email: resent, intent: "code" }));
+    const code = __lastSignupCodeForTests(resent) ?? "";
+    const again = await signup(issued, form({ email: resent, intent: "code" }));
+    expect(again?.error).toMatch(/Wait \d+ seconds/);
+    expect(__lastSignupCodeForTests(resent)).toBe(code);
+    __resetSignupCodesForTests();
+    await expect(signup(issued, form({ email: resent, intent: "create", verificationCode: code }))).rejects.toThrow("/app/hiring?welcome=1");
+    const user = db().users.find((u) => u.email === resent);
+    if (user) db().users.splice(db().users.indexOf(user), 1);
   });
 });
