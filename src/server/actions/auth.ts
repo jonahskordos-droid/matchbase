@@ -201,6 +201,13 @@ function verificationState(email: string, prev?: FormState): { email: string; re
   return resendAvailableAt ? { email, resendAvailableAt } : { email };
 }
 
+/** A previous code step, only when a code was actually emailed. */
+function carriedVerification(prev: FormState, email: string): { email: string; resendAvailableAt: number } | undefined {
+  const current = prev?.verification;
+  if (!current || current.email !== email || current.resendAvailableAt == null) return undefined;
+  return { email: current.email, resendAvailableAt: current.resendAvailableAt };
+}
+
 /** Emails a new code, or refuses while the resend countdown is still running. */
 async function deliverSignupCode(email: string): Promise<
   | { ok: true; verification: { email: string; resendAvailableAt: number } }
@@ -286,26 +293,25 @@ async function signup(accountType: "employer" | "candidate", _prev: FormState, f
   const emailHint = String(form.get("email") ?? "")
     .trim()
     .toLowerCase();
-  const keepVerification = intent !== "code" || _prev?.verification?.email === emailHint;
-  const prevVerification = keepVerification && _prev?.verification?.email === emailHint ? _prev.verification : emailHint && keepVerification ? { email: emailHint } : undefined;
+  const carried = carriedVerification(_prev, emailHint);
 
   // Verify ABN can run before email/password — only org + ABN are required.
   if (intent === "abn") {
-    if (accountType !== "employer") return prevVerification ? { verification: prevVerification } : {};
+    if (accountType !== "employer") return carried ? { verification: carried } : {};
     const abnParsed = readAbnVerifyFields(form);
     if (!abnParsed.success) {
-      return { fieldErrors: toFieldErrors(abnParsed.error), ...(prevVerification ? { verification: prevVerification } : {}), ...(_prev?.abn ? { abn: _prev.abn } : {}) };
+      return { fieldErrors: toFieldErrors(abnParsed.error), ...(carried ? { verification: carried } : {}), ...(_prev?.abn ? { abn: _prev.abn } : {}) };
     }
     const checked = await checkAbn(abnParsed.data);
-    if ("error" in checked) return { error: checked.error, ...(prevVerification ? { verification: prevVerification } : {}) };
-    return { abn: checked.view, ...(prevVerification ? { verification: prevVerification } : {}) };
+    if ("error" in checked) return { error: checked.error, ...(carried ? { verification: carried } : {}) };
+    return { abn: checked.view, ...(carried ? { verification: carried } : {}) };
   }
 
   const parsed = readSignupFields(form);
   if (!parsed.success) {
     return {
       fieldErrors: toFieldErrors(parsed.error),
-      ...(keepVerification && emailHint ? { verification: { email: emailHint } } : {}),
+      ...(carried ? { verification: carried } : {}),
       ...(_prev?.abn ? { abn: _prev.abn } : {}),
     };
   }
@@ -348,7 +354,7 @@ async function signup(accountType: "employer" | "candidate", _prev: FormState, f
   let business: Extract<DecideOutcome, { ok: true }> | undefined;
   if (employer) {
     const decided = await decideBusiness(v, form);
-    if (!decided.ok) return { ...decided.state, verification: { email: v.email } };
+    if (!decided.ok) return { ...decided.state, verification: verificationState(v.email, _prev) };
     business = decided.business;
   }
 
@@ -372,7 +378,7 @@ async function signup(accountType: "employer" | "candidate", _prev: FormState, f
       redirect(v.accountType === "employer" ? await employerWelcomeHome(form) : candidateAfterSignup(form));
     } catch (err) {
       if (isStorageError(err) && err.code === "conflict") {
-        return { fieldErrors: { email: err.message }, verification: { email: v.email } };
+        return { fieldErrors: { email: err.message }, verification: verificationState(v.email, _prev) };
       }
       throw err;
     }

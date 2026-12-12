@@ -40,13 +40,12 @@ export function SignupForm({
   const biz = useBusinessFields(state?.abn);
 
   const normalizedEmail = email.trim().toLowerCase();
-  const onVerifyStep = Boolean(state?.verification && state.verification.email === normalizedEmail);
+  const onVerifyStep = Boolean(state?.verification?.resendAvailableAt && state.verification.email === normalizedEmail);
   const resendAvailableAt = onVerifyStep ? state?.verification?.resendAvailableAt : undefined;
   const resendWait = useResendCountdown(resendAvailableAt);
 
   const employer = type === "employer";
   const abnReady = !employer || biz.ready;
-  const canContinue = abnReady;
   const canCreate = onVerifyStep && abnReady;
 
   const fe = { ...(state?.fieldErrors ?? {}) };
@@ -144,6 +143,12 @@ export function SignupForm({
           aria-invalid={!!fe.email}
         />
       </Field>
+      {onVerifyStep ? null : (
+        <div className="space-y-2">
+          <ReceiveCodeButton pending={pending} />
+          <p className="text-center text-xs text-muted-foreground">Enter your email, then receive a 6-digit code. Nothing is emailed until you click this.</p>
+        </div>
+      )}
       <Field label="Password" htmlFor="password" error={fe.password} hint="At least 10 characters." required>
         <Input
           id="password"
@@ -233,7 +238,6 @@ export function SignupForm({
         onVerifyStep={onVerifyStep}
         accountLabel={employer ? "Create employer account" : "Create free profile"}
         pending={pending}
-        canContinue={canContinue}
         canCreate={canCreate}
         needAbn={employer && !biz.ready}
       />
@@ -255,6 +259,17 @@ function useResendCountdown(availableAt?: number) {
   return Math.max(0, Math.ceil((availableAt - now) / 1000));
 }
 
+function ReceiveCodeButton({ pending }: { pending: boolean }) {
+  const status = useFormStatus();
+  const busy = pending || status.pending;
+  const intent = String(status.data?.get("intent") ?? "");
+  return (
+    <Button type="submit" name="intent" value="code" variant="secondary" className="w-full" disabled={busy}>
+      {busy && intent === "code" ? "Sending code…" : "Receive verification code"}
+    </Button>
+  );
+}
+
 function ResendCodeButton({ resendWait, pending }: { resendWait: number; pending: boolean }) {
   const status = useFormStatus();
   const busy = pending || status.pending;
@@ -271,14 +286,12 @@ function SignupButtons({
   onVerifyStep,
   accountLabel,
   pending,
-  canContinue,
   canCreate,
   needAbn,
 }: {
   onVerifyStep: boolean;
   accountLabel: string;
   pending: boolean;
-  canContinue: boolean;
   canCreate: boolean;
   needAbn: boolean;
 }) {
@@ -286,14 +299,7 @@ function SignupButtons({
   const busy = pending || status.pending;
   const intent = String(status.data?.get("intent") ?? "");
   if (!onVerifyStep) {
-    return (
-      <div className="space-y-2">
-        <Button type="submit" name="intent" value="code" className="w-full" disabled={busy || !canContinue}>
-          {busy && intent !== "abn" ? "Sending code…" : "Continue"}
-        </Button>
-        {needAbn ? <p className="text-center text-xs text-muted-foreground">Verify your ABN and confirm the matching name before continuing.</p> : null}
-      </div>
-    );
+    return needAbn ? <p className="text-center text-xs text-muted-foreground">Verify your ABN and confirm the matching name before receiving a code.</p> : null;
   }
   return (
     <div className="space-y-2">
