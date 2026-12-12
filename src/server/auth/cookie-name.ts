@@ -10,3 +10,5 @@ export const SUPABASE_OAUTH_COOKIE = "mf_supabase_oauth";
 export const PREVIEW_DEMO_COOKIE = "mb_preview_demo";
 /** Hashed signup verification code. The code itself is never stored. */
 export const SIGNUP_CODE_COOKIE = "mb_signup_code";
+/** Proof that this browser confirmed the signup code. The code itself is not stored. */
+export const SIGNUP_VERIFIED_COOKIE = "mb_signup_verified";

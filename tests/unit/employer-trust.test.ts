@@ -74,12 +74,12 @@ describe("employer trust — fake claim cannot lock a company (Scenarios A–C)"
     const email = `${emailPrefix}-${++n}@gmail.com`;
     const issued = await signup(undefined, form({ email, intent: "code" }));
     const code = __lastSignupCodeForTests(email) ?? "";
+    const confirmed = await signup(issued, form({ email, intent: "confirm", verificationCode: code }));
     const result = await signup(
-      issued,
+      confirmed,
       form({
         email,
         intent: "create",
-        verificationCode: code,
         abnDecision: "confirm",
         abnName: "APPLE PTY LTD",
       }),

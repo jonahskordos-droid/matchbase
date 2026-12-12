@@ -2,7 +2,7 @@ import "server-only";
 import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import { cookies } from "next/headers";
 import { env, integrations } from "@/config/env";
-import { SIGNUP_CODE_COOKIE } from "@/server/auth/cookie-name";
+import { SIGNUP_CODE_COOKIE, SIGNUP_VERIFIED_COOKIE } from "@/server/auth/cookie-name";
 
 /**
  * One-time signup codes. Only a hash is kept, bound to the email address.
@@ -210,8 +210,69 @@ export function __lastSignupCodeForTests(email: string): string | undefined {
   return lastIssued.email === email ? lastIssued.code : undefined;
 }
 
+const VERIFIED_MS = 30 * 60_000;
+const verifiedEmails = globalThis as unknown as { __mbSignupVerified?: Map<string, number> };
+function verifiedMap(): Map<string, number> {
+  return (verifiedEmails.__mbSignupVerified ??= new Map());
+}
+
+function sealVerified(email: string, exp: number): string {
+  const body = Buffer.from(JSON.stringify({ email, exp })).toString("base64url");
+  const sig = createHmac("sha256", env.SESSION_SECRET).update(`signup-verified\0${body}`).digest("base64url");
+  return `${body}.${sig}`;
+}
+
+function openVerified(token: string | undefined): { email: string; exp: number } | null {
+  if (!token) return null;
+  const dot = token.lastIndexOf(".");
+  if (dot <= 0) return null;
+  const body = token.slice(0, dot);
+  const sig = token.slice(dot + 1);
+  const expected = createHmac("sha256", env.SESSION_SECRET).update(`signup-verified\0${body}`).digest("base64url");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(body, "base64url").toString()) as { email?: string; exp?: number };
+    if (!parsed.email || typeof parsed.exp !== "number") return null;
+    return { email: parsed.email, exp: parsed.exp };
+  } catch {
+    return null;
+  }
+}
+
+/** Remembers that this email entered the right code. A new code clears it. */
+export async function markSignupEmailVerified(email: string): Promise<void> {
+  const exp = Date.now() + VERIFIED_MS;
+  verifiedMap().set(email, exp);
+  const jar = await cookies();
+  jar.set(SIGNUP_VERIFIED_COOKIE, sealVerified(email, exp), {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: env.NODE_ENV === "production",
+    path: "/",
+    maxAge: Math.ceil(VERIFIED_MS / 1000),
+  });
+}
+
+export async function clearSignupEmailVerified(email: string): Promise<void> {
+  verifiedMap().delete(email);
+  const jar = await cookies();
+  const stored = openVerified(jar.get(SIGNUP_VERIFIED_COOKIE)?.value);
+  if (!stored || stored.email === email) jar.delete(SIGNUP_VERIFIED_COOKIE);
+}
+
+export async function signupEmailIsVerified(email: string): Promise<boolean> {
+  const jar = await cookies();
+  const stored = openVerified(jar.get(SIGNUP_VERIFIED_COOKIE)?.value);
+  if (stored && stored.exp > Date.now()) verifiedMap().set(stored.email, stored.exp);
+  const exp = verifiedMap().get(email);
+  return typeof exp === "number" && exp > Date.now();
+}
+
 export function __resetSignupCodesForTests() {
   pendingCodes().clear();
+  verifiedMap().clear();
   lastIssued.email = "";
   lastIssued.code = "";
 }

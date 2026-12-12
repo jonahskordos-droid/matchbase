@@ -298,8 +298,9 @@ describe("employer signup with an ABN", () => {
     const email = fields.email ?? `abn-${++n}@example.com`;
     const issued = await signup(undefined, form({ ...fields, email, intent: "code" }));
     const code = __lastSignupCodeForTests(email) ?? "";
-    const extra = decision ? decision(issued) : {};
-    const result = await signup(issued, form({ ...fields, ...extra, email, intent: "create", verificationCode: code })).catch((e: Error) => e);
+    const confirmed = await signup(issued, form({ ...fields, email, intent: "confirm", verificationCode: code }));
+    const extra = decision ? decision(confirmed ?? issued) : {};
+    const result = await signup(confirmed, form({ ...fields, ...extra, email, intent: "create" })).catch((e: Error) => e);
     const user = db().users.find((u) => u.email === email);
     const member = user && db().members.find((m) => m.userId === user.id);
     const org = member && db().organisations.find((o) => o.id === member.orgId);
@@ -308,7 +309,7 @@ describe("employer signup with an ABN", () => {
 
   it("rejects a bad checksum as a field error without calling the registry", async () => {
     const before = calls.length;
-    const result = await signup(undefined, form({ email: "bad-abn@example.com", organisation: "Officeworks", abn: "51 824 753 557", intent: "code" }));
+    const result = await signup(undefined, form({ email: "bad-abn@example.com", organisation: "Officeworks", abn: "51 824 753 557", intent: "create" }));
     expect(result?.fieldErrors?.abn).toMatch(/isn't a valid ABN/);
     expect(result?.verification).toBeUndefined();
     expect(calls.length).toBe(before);
@@ -341,13 +342,14 @@ describe("employer signup with an ABN", () => {
   it("can confirm, go back and correct the name, then confirm again", async () => {
     const email = "correct-me@example.com";
     const issued = await signup(undefined, form({ email, organisation: "Bean Street Cafe", abn: ABN.officeworks, intent: "code" }));
-    expect(issued?.abn?.match.kind).toBe("none");
-    const rechecked = await signup(issued, form({ email, organisation: "Officeworks", abn: ABN.officeworks, intent: "abn" }));
+    const confirmed = await signup(issued, form({ email, intent: "confirm", verificationCode: __lastSignupCodeForTests(email) ?? "" }));
+    expect(confirmed?.emailVerified).toBe(true);
+    const rechecked = await signup(confirmed, form({ email, organisation: "Officeworks", abn: ABN.officeworks, intent: "abn" }));
     expect(rechecked?.verification?.email).toBe(email);
     expect(rechecked?.abn).toMatchObject({ match: { kind: "likely" }, checkedFor: { organisation: "Officeworks" } });
     const done = await signup(
       rechecked,
-      form({ email, organisation: "Officeworks", abn: ABN.officeworks, intent: "create", verificationCode: __lastSignupCodeForTests(email) ?? "", abnDecision: "confirm", abnName: "OFFICEWORKS LTD" }),
+      form({ email, organisation: "Officeworks", abn: ABN.officeworks, intent: "create", abnDecision: "confirm", abnName: "OFFICEWORKS LTD" }),
     ).catch((e: Error) => e);
     expect(String(done)).toContain("redirect:");
   });

@@ -18,7 +18,7 @@ export function signupVerificationEmailReady(): { ok: true } | { ok: false; erro
   if (process.env.NODE_ENV === "test") return { ok: true };
   if (integrations.email && (env.EMAIL_PROVIDER === "resend" || env.EMAIL_PROVIDER === "postmark")) return { ok: true };
   console.error("Signup verification email is not configured. Set EMAIL_PROVIDER to resend or postmark and set EMAIL_API_KEY.");
-  return { ok: false, error: USER_ERROR };
+  return { ok: false, error: "Verification email isn't connected on this site yet, so the code was not sent." };
 }
 
 function signupVerificationText(code: string): string {
@@ -97,7 +97,11 @@ export async function sendSignupVerificationEmail(to: string, code: string): Pro
         body: JSON.stringify({ from, to: [to], subject, html, text }),
         signal: AbortSignal.timeout(12_000),
       });
-      if (!response.ok) return { ok: false, error: USER_ERROR };
+      if (!response.ok) {
+        const detail = (await response.text()).replaceAll(code, "******").slice(0, 300);
+        console.error(`Signup verification email was rejected (${response.status}). ${detail}`);
+        return { ok: false, error: USER_ERROR };
+      }
       return { ok: true };
     }
 
@@ -119,7 +123,11 @@ export async function sendSignupVerificationEmail(to: string, code: string): Pro
         }),
         signal: AbortSignal.timeout(12_000),
       });
-      if (!response.ok) return { ok: false, error: USER_ERROR };
+      if (!response.ok) {
+        const detail = (await response.text()).replaceAll(code, "******").slice(0, 300);
+        console.error(`Signup verification email was rejected (${response.status}). ${detail}`);
+        return { ok: false, error: USER_ERROR };
+      }
       return { ok: true };
     }
   } catch {

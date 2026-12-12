@@ -167,9 +167,9 @@ describe("signup action", () => {
     return signupForm({ email, ...overrides });
   }
 
-  it("rejects a mismatched confirm password before creating an account or issuing a code", async () => {
+  it("rejects a mismatched confirm password before creating an account", async () => {
     const before = db().users.length;
-    const result = await signup(undefined, form({ confirmPassword: "different-password", intent: "code" }));
+    const result = await signup(undefined, form({ confirmPassword: "different-password", intent: "create" }));
     expect(result?.fieldErrors?.confirmPassword).toBe("Passwords do not match");
     expect(result?.verification).toBeUndefined();
     expect(db().users.length).toBe(before);
@@ -184,11 +184,14 @@ describe("signup action", () => {
     expect(JSON.stringify(issued)).not.toContain(code);
     expect(db().users.some((u) => u.email === email)).toBe(false);
 
-    const wrong = await signup(issued, form({ intent: "create", verificationCode: code === "000000" ? "111111" : "000000" }));
+    const wrong = await signup(issued, form({ intent: "confirm", verificationCode: code === "000000" ? "111111" : "000000" }));
     expect(wrong?.fieldErrors?.verificationCode).toBe("That code doesn't match.");
+    expect(wrong?.emailVerified).not.toBe(true);
     expect(db().users.some((u) => u.email === email)).toBe(false);
 
-    await expect(signup(wrong, form({ intent: "create", verificationCode: code }))).rejects.toThrow("/app/hiring?welcome=1");
+    const confirmed = await signup(wrong, form({ intent: "confirm", verificationCode: code }));
+    expect(confirmed?.emailVerified).toBe(true);
+    await expect(signup(confirmed, form({ intent: "create" }))).rejects.toThrow("/app/hiring?welcome=1");
 
     const user = db().users.find((u) => u.email === email);
     const credential = db().credentials.find((c) => c.userId === user?.id);
@@ -199,8 +202,8 @@ describe("signup action", () => {
     expect(verifyPassword("correct-horse", credential?.passwordHash ?? "")).toBe(true);
 
     db().users.splice(db().users.indexOf(user!), 1);
-    const replay = await signup(undefined, form({ intent: "create", verificationCode: code }));
-    expect(replay?.fieldErrors?.verificationCode).toBe("Request a verification code for this email first.");
+    const replay = await signup(undefined, form({ intent: "create" }));
+    expect(replay?.error).toBe("Verify your email before creating your account.");
     expect(db().users.some((u) => u.email === email)).toBe(false);
   });
 
@@ -209,7 +212,9 @@ describe("signup action", () => {
     const issued = await candidateSignup(undefined, signupForm({ email: seeker, intent: "code" }));
     const code = __lastSignupCodeForTests(seeker) ?? "";
     expect(JSON.stringify(issued)).not.toContain(code);
-    await expect(candidateSignup(issued, signupForm({ email: seeker, intent: "create", verificationCode: code }))).rejects.toThrow("redirect:/candidate");
+    const confirmed = await candidateSignup(issued, signupForm({ email: seeker, intent: "confirm", verificationCode: code }));
+    expect(confirmed?.emailVerified).toBe(true);
+    await expect(candidateSignup(confirmed, signupForm({ email: seeker, intent: "create" }))).rejects.toThrow("redirect:/candidate");
 
     const user = db().users.find((u) => u.email === seeker)!;
     expect(db().candidates.some((c) => c.userId === user.id)).toBe(true);
@@ -224,7 +229,9 @@ describe("signup action", () => {
     expect(again?.error).toMatch(/Wait \d+ seconds/);
     expect(__lastSignupCodeForTests(resent)).toBe(code);
     __resetSignupCodesForTests();
-    await expect(signup(issued, form({ email: resent, intent: "create", verificationCode: code }))).rejects.toThrow("/app/hiring?welcome=1");
+    const confirmed = await signup(issued, form({ email: resent, intent: "confirm", verificationCode: code }));
+    expect(confirmed?.emailVerified).toBe(true);
+    await expect(signup(confirmed, form({ email: resent, intent: "create" }))).rejects.toThrow("/app/hiring?welcome=1");
     const user = db().users.find((u) => u.email === resent);
     if (user) db().users.splice(db().users.indexOf(user), 1);
   });
