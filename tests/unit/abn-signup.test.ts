@@ -8,7 +8,7 @@ import type { VerificationStatus } from "@/lib/domain/types";
 import { readSignupFields, toFieldErrors } from "@/lib/signup-validation";
 import { employerSignup as signup, type FormState } from "@/server/actions/auth";
 import { createAbrClient, lookupAbn, parseAbrResponse, setAbrClientForTests, type AbrClient } from "@/server/abr/client";
-import { __resetSignupCodesForTests } from "@/server/auth/signup-code";
+import { __lastSignupCodeForTests, __resetSignupCodesForTests } from "@/server/auth/signup-code";
 import { db } from "@/server/demo/store";
 
 vi.mock("next/headers", () => ({
@@ -297,7 +297,7 @@ describe("employer signup with an ABN", () => {
   async function create(fields: Record<string, string>, decision?: (s: FormState) => Record<string, string>) {
     const email = fields.email ?? `abn-${++n}@example.com`;
     const issued = await signup(undefined, form({ ...fields, email, intent: "code" }));
-    const code = issued?.verification?.demoCode ?? "";
+    const code = __lastSignupCodeForTests(email) ?? "";
     const extra = decision ? decision(issued) : {};
     const result = await signup(issued, form({ ...fields, ...extra, email, intent: "create", verificationCode: code })).catch((e: Error) => e);
     const user = db().users.find((u) => u.email === email);
@@ -347,7 +347,7 @@ describe("employer signup with an ABN", () => {
     expect(rechecked?.abn).toMatchObject({ match: { kind: "likely" }, checkedFor: { organisation: "Officeworks" } });
     const done = await signup(
       rechecked,
-      form({ email, organisation: "Officeworks", abn: ABN.officeworks, intent: "create", verificationCode: issued?.verification?.demoCode ?? "", abnDecision: "confirm", abnName: "OFFICEWORKS LTD" }),
+      form({ email, organisation: "Officeworks", abn: ABN.officeworks, intent: "create", verificationCode: __lastSignupCodeForTests(email) ?? "", abnDecision: "confirm", abnName: "OFFICEWORKS LTD" }),
     ).catch((e: Error) => e);
     expect(String(done)).toContain("redirect:");
   });

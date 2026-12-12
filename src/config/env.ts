@@ -36,6 +36,8 @@ const schema = z.object({
 
   EMAIL_PROVIDER: z.enum(["none", "resend", "postmark"]).default("none"),
   EMAIL_API_KEY: optionalString,
+  /** From address for account mail. Defaults to the Matchbase company mailbox. */
+  EMAIL_FROM: optionalString,
 
   ABR_GUID: optionalString,
 

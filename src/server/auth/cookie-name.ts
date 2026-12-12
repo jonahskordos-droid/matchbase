@@ -8,3 +8,5 @@ export const OAUTH_SIGNUP_COOKIE = "mf_oauth_signup";
 export const SUPABASE_OAUTH_COOKIE = "mf_supabase_oauth";
 /** Preview only. Marks this browser as a practice-account session so demo data stays in use. */
 export const PREVIEW_DEMO_COOKIE = "mb_preview_demo";
+/** Hashed signup verification code. The code itself is never stored. */
+export const SIGNUP_CODE_COOKIE = "mb_signup_code";

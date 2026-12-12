@@ -1,6 +1,6 @@
 "use client";
 
-import { startTransition, useActionState, useState } from "react";
+import { startTransition, useActionState, useEffect, useState } from "react";
 import Link from "next/link";
 import { CircleAlert } from "lucide-react";
 import { completeCandidateOAuthSignup, completeEmployerOAuthSignup } from "@/server/actions/auth";
@@ -40,12 +40,14 @@ export function OAuthSignupForm({
   const [dismissedFields, setDismissedFields] = useState<string[]>([]);
   const biz = useBusinessFields(state?.abn);
 
-  // Remember the code we sent, even when a later response (an ABN check) doesn't repeat it.
-  const [sent, setSent] = useState<{ email: string; demoCode?: string; existing: boolean } | null>(null);
+  // Remember the emailed code step, even when a later response (an ABN check) doesn't repeat it.
+  const [sent, setSent] = useState<{ email: string; existing: boolean; resendAvailableAt?: number } | null>(null);
   // Only a "send code" response says whether the email has an account.
   const incoming =
-    state?.verification && typeof state.existingAccount === "boolean" ? { email: state.verification.email, demoCode: state.verification.demoCode, existing: state.existingAccount } : null;
-  if (incoming && (sent?.email !== incoming.email || sent.demoCode !== incoming.demoCode)) {
+    state?.verification && typeof state.existingAccount === "boolean"
+      ? { email: state.verification.email, existing: state.existingAccount, resendAvailableAt: state.verification.resendAvailableAt }
+      : null;
+  if (incoming && (sent?.email !== incoming.email || sent.resendAvailableAt !== incoming.resendAvailableAt)) {
     setSent(incoming);
     setCode("");
   }
@@ -96,17 +98,12 @@ export function OAuthSignupForm({
     });
   }
 
+  const resendWait = useResendCountdown(codeSent ? sent?.resendAvailableAt : undefined);
   const codeBlock = codeSent ? (
     <>
-      {sent.demoCode ? (
-        <div role="status" aria-live="polite">
-          <p className="text-sm text-muted-foreground">
-            Email is not configured, so this code was not emailed. Verification code <span className="font-mono text-sm font-semibold tracking-[0.18em] text-foreground">{sent.demoCode}</span>
-          </p>
-        </div>
-      ) : (
-        <p className="text-xs text-muted-foreground">We emailed a 6-digit code to {sent.email}.</p>
-      )}
+      <p role="status" className="text-sm text-muted-foreground">
+        We sent a 6-digit code to <span className="font-medium text-foreground">{sent.email}</span>. It expires in 10 minutes.
+      </p>
       <Field label="Verification code" htmlFor="verificationCode" error={fe.verificationCode} required>
         <Input
           id="verificationCode"
@@ -141,8 +138,8 @@ export function OAuthSignupForm({
           }}
         />
       </Field>
-      <Button type="submit" name="intent" value="code" variant="secondary" size="sm" disabled={pending}>
-        {codeSent ? "Send a new code" : "Send code"}
+      <Button type="submit" name="intent" value="code" variant="secondary" size="sm" disabled={pending || resendWait > 0}>
+        {codeSent ? (resendWait > 0 ? `Resend verification code in ${resendWait}s` : "Resend verification code") : "Send code"}
       </Button>
     </div>
   ) : (
@@ -241,4 +238,17 @@ export function OAuthSignupForm({
       ) : null}
     </form>
   );
+}
+
+function useResendCountdown(availableAt?: number) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!availableAt) return;
+    setNow(Date.now());
+    if (availableAt <= Date.now()) return;
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [availableAt]);
+  if (!availableAt) return 0;
+  return Math.max(0, Math.ceil((availableAt - now) / 1000));
 }

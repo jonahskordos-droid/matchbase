@@ -28,7 +28,18 @@ import {
 } from "@/lib/signup-validation";
 import { hashPassword, verifyPassword } from "@/server/auth/password";
 import { ensureSupabasePortalAdmin, isReservedPortalEmail, portalHome } from "@/server/auth/portal-admin";
-import { consumeSignupCode, issueSignupCode, signupCodeDeliveryAvailable, signupCodeError } from "@/server/auth/signup-code";
+import {
+  consumeSignupCode,
+  discardSignupCode,
+  issueSignupCode,
+  loadSignupCode,
+  rememberSignupCode,
+  SIGNUP_CODE_RESEND_MS,
+  signupCodeError,
+  signupCodeResendWait,
+  syncSignupCode,
+  type SignupCodeResult,
+} from "@/server/auth/signup-code";
 import { endSession, getEmployerContext, getSessionUser, homeFor, homeForAsync, startSession } from "@/server/auth/session";
 import { PREVIEW_DEMO_COOKIE } from "@/server/auth/cookie-name";
 import { loadSupabaseSessionUser, signOutSupabaseAuth } from "@/server/auth/supabase-context";
@@ -37,6 +48,7 @@ import { commit, db } from "@/server/demo/store";
 import { dataMode, getHiringRepo, isStorageError } from "@/server/db";
 import { runWithDataMode } from "@/server/db/mode";
 import { audit } from "@/server/services/audit";
+import { sendSignupVerificationEmail, signupVerificationEmailReady } from "@/server/services/signup-email";
 import { userClient } from "@/server/supabase/clients";
 import { newId } from "@/server/util/ids";
 import { rateLimit } from "@/server/util/rate-limit";
@@ -54,8 +66,8 @@ export type FormState =
   | {
       error?: string;
       fieldErrors?: Record<string, string>;
-      /** Present after a code is issued. demoCode is only set for demo delivery — it is not emailed. */
-      verification?: { email: string; demoCode?: string };
+      /** Present after a code is emailed. The code itself is never returned. */
+      verification?: { email: string; resendAvailableAt?: number };
       /** Employer signup: what the ABR said about the ABN. Never includes the ABR GUID. */
       abn?: AbnCheckView;
       /** Google/Apple signup: the typed email already has an account, so the code connects it instead. */
@@ -184,6 +196,55 @@ const CODE_REQUESTS_PER_EMAIL = 5;
 const CODE_REQUEST_WINDOW_MS = 10 * 60_000;
 const CODE_REQUESTS_PER_IP = 20;
 
+function verificationState(email: string, prev?: FormState): { email: string; resendAvailableAt?: number } {
+  const resendAvailableAt = prev?.verification?.email === email ? prev.verification.resendAvailableAt : undefined;
+  return resendAvailableAt ? { email, resendAvailableAt } : { email };
+}
+
+/** A previous code step, only when a code was actually emailed. */
+function carriedVerification(prev: FormState, email: string): { email: string; resendAvailableAt: number } | undefined {
+  const current = prev?.verification;
+  if (!current || current.email !== email || current.resendAvailableAt == null) return undefined;
+  return { email: current.email, resendAvailableAt: current.resendAvailableAt };
+}
+
+/** Emails a new code, or refuses while the resend countdown is still running. */
+async function deliverSignupCode(email: string): Promise<
+  | { ok: true; verification: { email: string; resendAvailableAt: number } }
+  | { ok: false; error: string; verification?: { email: string; resendAvailableAt?: number } }
+> {
+  const delivery = signupVerificationEmailReady();
+  if (!delivery.ok) return { ok: false, error: delivery.error };
+  await loadSignupCode();
+  const wait = signupCodeResendWait(email);
+  if (wait > 0) {
+    const seconds = Math.ceil(wait / 1000);
+    return {
+      ok: false,
+      error: `Wait ${seconds} second${seconds === 1 ? "" : "s"} before requesting another code.`,
+      verification: { email, resendAvailableAt: Date.now() + wait },
+    };
+  }
+  const limited = await limitSignupCodeRequest(email);
+  if (limited) return { ok: false, error: limited, verification: { email } };
+  const code = issueSignupCode(email);
+  await rememberSignupCode(email);
+  const sent = await sendSignupVerificationEmail(email, code);
+  if (!sent.ok) {
+    discardSignupCode(email);
+    await syncSignupCode(email);
+    return { ok: false, error: sent.error };
+  }
+  return { ok: true, verification: { email, resendAvailableAt: Date.now() + SIGNUP_CODE_RESEND_MS } };
+}
+
+async function takeSignupCode(email: string, code: string): Promise<SignupCodeResult> {
+  await loadSignupCode();
+  const check = consumeSignupCode(email, code);
+  await syncSignupCode(email);
+  return check;
+}
+
 async function limitSignupCodeRequest(email: string): Promise<string | null> {
   const ip = (await headers()).get("x-forwarded-for")?.split(",")[0]?.trim() || "local";
   const byEmail = rateLimit(`signup-code:${email}`, CODE_REQUESTS_PER_EMAIL, CODE_REQUEST_WINDOW_MS);
@@ -232,26 +293,25 @@ async function signup(accountType: "employer" | "candidate", _prev: FormState, f
   const emailHint = String(form.get("email") ?? "")
     .trim()
     .toLowerCase();
-  const keepVerification = intent !== "code" || _prev?.verification?.email === emailHint;
-  const prevVerification = keepVerification && _prev?.verification?.email === emailHint ? _prev.verification : emailHint && keepVerification ? { email: emailHint } : undefined;
+  const carried = carriedVerification(_prev, emailHint);
 
   // Verify ABN can run before email/password — only org + ABN are required.
   if (intent === "abn") {
-    if (accountType !== "employer") return prevVerification ? { verification: prevVerification } : {};
+    if (accountType !== "employer") return carried ? { verification: carried } : {};
     const abnParsed = readAbnVerifyFields(form);
     if (!abnParsed.success) {
-      return { fieldErrors: toFieldErrors(abnParsed.error), ...(prevVerification ? { verification: prevVerification } : {}), ...(_prev?.abn ? { abn: _prev.abn } : {}) };
+      return { fieldErrors: toFieldErrors(abnParsed.error), ...(carried ? { verification: carried } : {}), ...(_prev?.abn ? { abn: _prev.abn } : {}) };
     }
     const checked = await checkAbn(abnParsed.data);
-    if ("error" in checked) return { error: checked.error, ...(prevVerification ? { verification: prevVerification } : {}) };
-    return { abn: checked.view, ...(prevVerification ? { verification: prevVerification } : {}) };
+    if ("error" in checked) return { error: checked.error, ...(carried ? { verification: carried } : {}) };
+    return { abn: checked.view, ...(carried ? { verification: carried } : {}) };
   }
 
   const parsed = readSignupFields(form);
   if (!parsed.success) {
     return {
       fieldErrors: toFieldErrors(parsed.error),
-      ...(keepVerification && emailHint ? { verification: { email: emailHint } } : {}),
+      ...(carried ? { verification: carried } : {}),
       ...(_prev?.abn ? { abn: _prev.abn } : {}),
     };
   }
@@ -266,10 +326,6 @@ async function signup(accountType: "employer" | "candidate", _prev: FormState, f
       : db().users.some((u) => u.email.toLowerCase() === v.email));
 
   if (intent === "code") {
-    const delivery = signupCodeDeliveryAvailable();
-    if (!delivery.ok) return { error: delivery.error, ...(keepVerification ? { verification: { email: v.email } } : {}) };
-    const limited = await limitSignupCodeRequest(v.email);
-    if (limited) return { error: limited, ...(keepVerification ? { verification: { email: v.email } } : {}) };
     if (emailTaken) return { fieldErrors: { email: "An account with this email already exists. Try signing in." } };
     let abnView: AbnCheckView | undefined;
     if (employer) {
@@ -277,30 +333,33 @@ async function signup(accountType: "employer" | "candidate", _prev: FormState, f
       if ("error" in checked) return { error: checked.error };
       abnView = checked.view;
     }
-    const code = issueSignupCode(v.email);
-    return { verification: { email: v.email, demoCode: code }, ...(abnView ? { abn: abnView } : {}) };
+    const delivered = await deliverSignupCode(v.email);
+    if (!delivered.ok) {
+      return { error: delivered.error, ...(delivered.verification ? { verification: delivered.verification } : {}), ...(abnView ? { abn: abnView } : {}) };
+    }
+    return { verification: delivered.verification, ...(abnView ? { abn: abnView } : {}) };
   }
 
   if (!rateLimit(`signup-verify:${v.email}`, 8, CODE_REQUEST_WINDOW_MS).ok) {
-    return { error: "Too many attempts. Please wait a few minutes and try again.", verification: { email: v.email } };
+    return { error: "Too many attempts. Please wait a few minutes and try again.", verification: verificationState(v.email, _prev) };
   }
   if (emailTaken) {
-    return { fieldErrors: { email: "An account with this email already exists. Try signing in." }, verification: { email: v.email } };
+    return { fieldErrors: { email: "An account with this email already exists. Try signing in." }, verification: verificationState(v.email, _prev) };
   }
 
   const code = normalizeVerificationCode(String(form.get("verificationCode") ?? ""));
   const formatError = verificationCodeFormatError(code);
-  if (formatError) return { fieldErrors: { verificationCode: formatError }, verification: { email: v.email } };
+  if (formatError) return { fieldErrors: { verificationCode: formatError }, verification: verificationState(v.email, _prev) };
 
   let business: Extract<DecideOutcome, { ok: true }> | undefined;
   if (employer) {
     const decided = await decideBusiness(v, form);
-    if (!decided.ok) return { ...decided.state, verification: { email: v.email } };
+    if (!decided.ok) return { ...decided.state, verification: verificationState(v.email, _prev) };
     business = decided.business;
   }
 
-  const check = consumeSignupCode(v.email, code);
-  if (check !== "ok") return { fieldErrors: { verificationCode: signupCodeError(check) }, verification: { email: v.email } };
+  const check = await takeSignupCode(v.email, code);
+  if (check !== "ok") return { fieldErrors: { verificationCode: signupCodeError(check) }, verification: verificationState(v.email, _prev) };
 
   if (dataMode() === "supabase") {
     try {
@@ -319,7 +378,7 @@ async function signup(accountType: "employer" | "candidate", _prev: FormState, f
       redirect(v.accountType === "employer" ? await employerWelcomeHome(form) : candidateAfterSignup(form));
     } catch (err) {
       if (isStorageError(err) && err.code === "conflict") {
-        return { fieldErrors: { email: err.message }, verification: { email: v.email } };
+        return { fieldErrors: { email: err.message }, verification: verificationState(v.email, _prev) };
       }
       throw err;
     }
@@ -395,11 +454,11 @@ async function completeOAuthSignup(accountType: "employer" | "candidate", _prev:
 
   if (intent === "code") {
     if (providerEmail) return {};
-    const delivery = signupCodeDeliveryAvailable();
-    if (!delivery.ok) return { error: delivery.error };
-    const limited = await limitSignupCodeRequest(email);
-    if (limited) return { error: limited };
-    return { verification: { email, demoCode: issueSignupCode(email) }, existingAccount: !!existing };
+    const delivered = await deliverSignupCode(email);
+    if (!delivered.ok) {
+      return { error: delivered.error, ...(delivered.verification ? { verification: delivered.verification } : {}), existingAccount: !!existing };
+    }
+    return { verification: delivered.verification, existingAccount: !!existing };
   }
 
   if (intent === "link") {
@@ -541,7 +600,7 @@ async function checkTypedCode(email: string, form: FormData): Promise<NonNullabl
   const code = normalizeVerificationCode(String(form.get("verificationCode") ?? ""));
   const formatError = verificationCodeFormatError(code);
   if (formatError) return { fieldErrors: { verificationCode: formatError } };
-  const check = consumeSignupCode(email, code);
+  const check = await takeSignupCode(email, code);
   return check === "ok" ? null : { fieldErrors: { verificationCode: signupCodeError(check) } };
 }
 

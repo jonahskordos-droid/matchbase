@@ -1,6 +1,6 @@
 "use client";
 
-import { startTransition, useActionState, useState } from "react";
+import { startTransition, useActionState, useEffect, useState } from "react";
 import { useFormStatus } from "react-dom";
 import Link from "next/link";
 import { CircleAlert } from "lucide-react";
@@ -30,22 +30,22 @@ export function SignupForm({
   const [verificationCode, setVerificationCode] = useState("");
   const [clientFieldErrors, setClientFieldErrors] = useState<Record<string, string>>({});
   const [dismissedFields, setDismissedFields] = useState<string[]>([]);
-  const [demoDelivery, setDemoDelivery] = useState<{ email: string; code: string } | null>(null);
-  const incomingDelivery = state?.verification?.demoCode ? { email: state.verification.email, code: state.verification.demoCode } : null;
-  if (incomingDelivery && (demoDelivery?.email !== incomingDelivery.email || demoDelivery.code !== incomingDelivery.code)) {
-    setDemoDelivery(incomingDelivery);
+  const [sentAt, setSentAt] = useState<number | undefined>();
+  const incomingAt = state?.verification?.resendAvailableAt;
+  if (incomingAt && incomingAt !== sentAt) {
+    setSentAt(incomingAt);
     setVerificationCode("");
   }
 
   const biz = useBusinessFields(state?.abn);
 
   const normalizedEmail = email.trim().toLowerCase();
-  const onVerifyStep = Boolean(state?.verification && state.verification.email === normalizedEmail);
-  const issuedCode = onVerifyStep ? (state?.verification?.demoCode ?? (demoDelivery?.email === normalizedEmail ? demoDelivery.code : undefined)) : undefined;
+  const onVerifyStep = Boolean(state?.verification?.resendAvailableAt && state.verification.email === normalizedEmail);
+  const resendAvailableAt = onVerifyStep ? state?.verification?.resendAvailableAt : undefined;
+  const resendWait = useResendCountdown(resendAvailableAt);
 
   const employer = type === "employer";
   const abnReady = !employer || biz.ready;
-  const canContinue = abnReady;
   const canCreate = onVerifyStep && abnReady;
 
   const fe = { ...(state?.fieldErrors ?? {}) };
@@ -143,6 +143,12 @@ export function SignupForm({
           aria-invalid={!!fe.email}
         />
       </Field>
+      {onVerifyStep ? null : (
+        <div className="space-y-2">
+          <ReceiveCodeButton pending={pending} />
+          <p className="text-center text-xs text-muted-foreground">Enter your email, then receive a 6-digit code. Nothing is emailed until you click this.</p>
+        </div>
+      )}
       <Field label="Password" htmlFor="password" error={fe.password} hint="At least 10 characters." required>
         <Input
           id="password"
@@ -174,16 +180,9 @@ export function SignupForm({
       </Field>
       {onVerifyStep ? (
         <>
-          {issuedCode ? (
-            <div role="status" aria-live="polite">
-              <p className="text-sm text-muted-foreground">
-                Email is not configured, so this code was not emailed. Verification code{" "}
-                <span className="font-mono text-sm font-semibold tracking-[0.18em] text-foreground">{issuedCode}</span>
-              </p>
-            </div>
-          ) : (
-            <p className="text-xs text-muted-foreground">Enter the 6-digit verification code for this email.</p>
-          )}
+          <p role="status" className="text-sm text-muted-foreground">
+            We sent a 6-digit code to <span className="font-medium text-foreground">{state?.verification?.email}</span>. It expires in 10 minutes.
+          </p>
           <Field label="Verification code" htmlFor="verificationCode" error={fe.verificationCode} required>
             <Input
               id="verificationCode"
@@ -201,6 +200,7 @@ export function SignupForm({
               }}
             />
           </Field>
+          <ResendCodeButton resendWait={resendWait} pending={pending} />
         </>
       ) : null}
       <div>
@@ -238,7 +238,6 @@ export function SignupForm({
         onVerifyStep={onVerifyStep}
         accountLabel={employer ? "Create employer account" : "Create free profile"}
         pending={pending}
-        canContinue={canContinue}
         canCreate={canCreate}
         needAbn={employer && !biz.ready}
       />
@@ -247,18 +246,52 @@ export function SignupForm({
   );
 }
 
+function useResendCountdown(availableAt?: number) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!availableAt) return;
+    setNow(Date.now());
+    if (availableAt <= Date.now()) return;
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [availableAt]);
+  if (!availableAt) return 0;
+  return Math.max(0, Math.ceil((availableAt - now) / 1000));
+}
+
+function ReceiveCodeButton({ pending }: { pending: boolean }) {
+  const status = useFormStatus();
+  const busy = pending || status.pending;
+  const intent = String(status.data?.get("intent") ?? "");
+  return (
+    <Button type="submit" name="intent" value="code" variant="secondary" className="w-full" disabled={busy}>
+      {busy && intent === "code" ? "Sending code…" : "Receive verification code"}
+    </Button>
+  );
+}
+
+function ResendCodeButton({ resendWait, pending }: { resendWait: number; pending: boolean }) {
+  const status = useFormStatus();
+  const busy = pending || status.pending;
+  const intent = String(status.data?.get("intent") ?? "");
+  const waiting = resendWait > 0;
+  return (
+    <Button type="submit" name="intent" value="code" variant="secondary" className="w-full" disabled={busy || waiting}>
+      {busy && intent === "code" ? "Sending code…" : waiting ? `Resend verification code in ${resendWait}s` : "Resend verification code"}
+    </Button>
+  );
+}
+
 function SignupButtons({
   onVerifyStep,
   accountLabel,
   pending,
-  canContinue,
   canCreate,
   needAbn,
 }: {
   onVerifyStep: boolean;
   accountLabel: string;
   pending: boolean;
-  canContinue: boolean;
   canCreate: boolean;
   needAbn: boolean;
 }) {
@@ -266,22 +299,12 @@ function SignupButtons({
   const busy = pending || status.pending;
   const intent = String(status.data?.get("intent") ?? "");
   if (!onVerifyStep) {
-    return (
-      <div className="space-y-2">
-        <Button type="submit" name="intent" value="code" className="w-full" disabled={busy || !canContinue}>
-          {busy && intent !== "abn" ? "Sending code…" : "Continue"}
-        </Button>
-        {needAbn ? <p className="text-center text-xs text-muted-foreground">Verify your ABN and confirm the matching name before continuing.</p> : null}
-      </div>
-    );
+    return needAbn ? <p className="text-center text-xs text-muted-foreground">Verify your ABN and confirm the matching name before receiving a code.</p> : null;
   }
   return (
     <div className="space-y-2">
       <Button type="submit" name="intent" value="create" className="w-full" disabled={busy || !canCreate}>
         {busy && intent === "create" ? "Creating account…" : accountLabel}
-      </Button>
-      <Button type="submit" name="intent" value="code" variant="secondary" className="w-full" disabled={busy}>
-        {busy && intent === "code" ? "Sending code…" : "Send a new code"}
       </Button>
       {needAbn ? <p className="text-center text-xs text-muted-foreground">Verify your ABN and confirm the matching name before creating your account.</p> : null}
     </div>
