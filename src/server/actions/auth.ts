@@ -204,7 +204,7 @@ function verificationState(email: string, prev?: FormState): { email: string; re
 /** Emails a new code, or refuses while the resend countdown is still running. */
 async function deliverSignupCode(email: string): Promise<
   | { ok: true; verification: { email: string; resendAvailableAt: number } }
-  | { ok: false; error: string; verification?: { email: string; resendAvailableAt: number } }
+  | { ok: false; error: string; verification?: { email: string; resendAvailableAt?: number } }
 > {
   const delivery = signupVerificationEmailReady();
   if (!delivery.ok) return { ok: false, error: delivery.error };

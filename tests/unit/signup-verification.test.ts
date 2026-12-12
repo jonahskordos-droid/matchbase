@@ -171,7 +171,7 @@ describe("signup action", () => {
     const before = db().users.length;
     const result = await signup(undefined, form({ confirmPassword: "different-password", intent: "code" }));
     expect(result?.fieldErrors?.confirmPassword).toBe("Passwords do not match");
-    expect(result?.verification?.demoCode).toBeUndefined();
+    expect(result?.verification).toBeUndefined();
     expect(db().users.length).toBe(before);
   });
 
