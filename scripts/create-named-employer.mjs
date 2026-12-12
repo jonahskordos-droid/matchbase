@@ -1,75 +1,63 @@
-import { timingSafeEqual } from "node:crypto";
-import { randomUUID } from "node:crypto";
 import { createClient } from "@supabase/supabase-js";
+import { randomUUID } from "node:crypto";
 
-export const dynamic = "force-dynamic";
-
-function sameSecret(expected: string, got: string): boolean {
-  const a = Buffer.from(expected);
-  const b = Buffer.from(got);
-  return a.length === b.length && timingSafeEqual(a, b);
+const password = process.env.ONE_TIME_EMPLOYER_PASSWORD?.trim();
+if (!password) {
+  console.log("One-time employer setup is not configured. Skipping.");
+  process.exit(0);
 }
 
-function id(prefix: string): string {
-  return `${prefix}_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+if (!url || !key) {
+  console.error("Supabase is not available for the one-time employer setup.");
+  process.exit(1);
 }
 
-export async function POST(request: Request) {
-  const expected = process.env.ONE_TIME_EMPLOYER_PASSWORD?.trim();
-  const got = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "").trim() ?? "";
-  if (!expected || !got || !sameSecret(expected, got)) {
-    return new Response("Not found", { status: 404 });
-  }
+const email = "melbourne@dukpop.com.au";
+const name = "Minsuk Kang";
+const organisation = "Down Under Korea PTY LTD";
+const legalName = "DOWN UNDER KOREA PTY LTD";
+const abn = "17697291642";
+const now = new Date().toISOString();
+const id = (prefix) => `${prefix}_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+const sb = createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } });
 
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!url || !key) {
-    return Response.json({ ok: false, detail: "Supabase is not available." }, { status: 500 });
-  }
+const { data: existing, error: existingErr } = await sb.from("profiles").select("id").eq("email", email).maybeSingle();
+if (existingErr) {
+  console.error("Could not check whether the employer email already exists.");
+  process.exit(1);
+}
+if (existing) {
+  console.log("Employer account already exists. Skipping.");
+  process.exit(0);
+}
 
-  const email = "melbourne@dukpop.com.au";
-  const name = "Minsuk Kang";
-  const organisation = "Down Under Korea PTY LTD";
-  const legalName = "DOWN UNDER KOREA PTY LTD";
-  const abn = "17697291642";
-  const now = new Date().toISOString();
-  const sb = createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } });
+const { data: created, error: createErr } = await sb.auth.admin.createUser({
+  email,
+  password,
+  email_confirm: true,
+  user_metadata: { name },
+});
+if (createErr || !created.user) {
+  console.error("Could not create the employer sign-in.");
+  process.exit(1);
+}
 
-  const { data: existing, error: existingErr } = await sb.from("profiles").select("id").eq("email", email).maybeSingle();
-  if (existingErr) {
-    return Response.json({ ok: false, detail: `email check: ${existingErr.message}` }, { status: 500 });
-  }
-  if (existing) {
-    return Response.json({ ok: true, detail: "already exists" });
-  }
-
-  const { data: created, error: createErr } = await sb.auth.admin.createUser({
-    email,
-    password: expected,
-    email_confirm: true,
-    user_metadata: { name },
-  });
-  if (createErr || !created.user) {
-    return Response.json({ ok: false, detail: `sign-in: ${createErr?.message ?? "no user"}` }, { status: 500 });
-  }
-
-  const userId = created.user.id;
-  const fail = async (detail: string) => {
-    await sb.auth.admin.deleteUser(userId);
-    return Response.json({ ok: false, detail }, { status: 500 });
-  };
-
+const userId = created.user.id;
+try {
   const { error: profileErr } = await sb.from("profiles").upsert(
     { id: userId, email, name, is_demo: false, created_at: now, must_change_password: false },
     { onConflict: "id" },
   );
-  if (profileErr) return fail(`profile: ${profileErr.message}`);
+  if (profileErr) throw new Error("profile");
 
   const orgId = id("org");
+  const slug = `down-under-korea-pty-ltd-${orgId.slice(-6)}`;
   const { error: orgErr } = await sb.from("organisations").insert({
     id: orgId,
     name: organisation,
-    slug: `down-under-korea-pty-ltd-${orgId.slice(-6)}`,
+    slug,
     industry: "Retail",
     headquarters: "VIC 3000",
     settings: {
@@ -114,7 +102,7 @@ export async function POST(request: Request) {
       },
     },
   });
-  if (orgErr) return fail(`organisation: ${orgErr.message}`);
+  if (orgErr) throw new Error("organisation");
 
   const { error: memErr } = await sb.from("org_members").insert({
     id: id("mem"),
@@ -125,8 +113,9 @@ export async function POST(request: Request) {
     assigned_job_ids: [],
     joined_at: now,
   });
-  if (memErr) return fail(`membership: ${memErr.message}`);
+  if (memErr) throw new Error("membership");
 
+  const periodEnd = new Date(Date.now() + 30 * 86400000).toISOString();
   const { error: subErr } = await sb.from("subscriptions").insert({
     id: id("sub"),
     org_id: orgId,
@@ -134,10 +123,10 @@ export async function POST(request: Request) {
     status: "active",
     provider: "mock",
     current_period_start: now,
-    current_period_end: new Date(Date.now() + 30 * 86400000).toISOString(),
+    current_period_end: periodEnd,
     cancel_at_period_end: false,
   });
-  if (subErr) return fail(`subscription: ${subErr.message}`);
+  if (subErr) throw new Error("subscription");
 
   const { error: claimErr } = await sb.from("organisation_claims").insert({
     id: id("oclaim"),
@@ -150,7 +139,11 @@ export async function POST(request: Request) {
     created_at: now,
     updated_at: now,
   });
-  if (claimErr) return fail(`claim: ${claimErr.message}`);
+  if (claimErr) throw new Error("claim");
 
-  return Response.json({ ok: true, detail: "created", orgId });
+  console.log("Employer account created.");
+} catch {
+  await sb.auth.admin.deleteUser(userId);
+  console.error("Employer account setup did not finish.");
+  process.exit(1);
 }
