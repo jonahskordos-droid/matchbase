@@ -195,6 +195,7 @@ export function SignupForm({
               }}
             />
           </Field>
+          <ResendCodeButton resendWait={resendWait} pending={pending} />
         </>
       ) : null}
       <div>
@@ -235,7 +236,6 @@ export function SignupForm({
         canContinue={canContinue}
         canCreate={canCreate}
         needAbn={employer && !biz.ready}
-        resendWait={resendWait}
       />
       {type === "candidate" ? <p className="text-center text-xs text-muted-foreground">Your profile stays private until you choose to make it discoverable.</p> : null}
     </form>
@@ -245,12 +245,26 @@ export function SignupForm({
 function useResendCountdown(availableAt?: number) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (!availableAt || availableAt <= Date.now()) return;
+    if (!availableAt) return;
+    setNow(Date.now());
+    if (availableAt <= Date.now()) return;
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
   }, [availableAt]);
   if (!availableAt) return 0;
   return Math.max(0, Math.ceil((availableAt - now) / 1000));
+}
+
+function ResendCodeButton({ resendWait, pending }: { resendWait: number; pending: boolean }) {
+  const status = useFormStatus();
+  const busy = pending || status.pending;
+  const intent = String(status.data?.get("intent") ?? "");
+  const waiting = resendWait > 0;
+  return (
+    <Button type="submit" name="intent" value="code" variant="secondary" className="w-full" disabled={busy || waiting}>
+      {busy && intent === "code" ? "Sending code…" : waiting ? `Resend verification code in ${resendWait}s` : "Resend verification code"}
+    </Button>
+  );
 }
 
 function SignupButtons({
@@ -260,7 +274,6 @@ function SignupButtons({
   canContinue,
   canCreate,
   needAbn,
-  resendWait,
 }: {
   onVerifyStep: boolean;
   accountLabel: string;
@@ -268,7 +281,6 @@ function SignupButtons({
   canContinue: boolean;
   canCreate: boolean;
   needAbn: boolean;
-  resendWait: number;
 }) {
   const status = useFormStatus();
   const busy = pending || status.pending;
@@ -287,9 +299,6 @@ function SignupButtons({
     <div className="space-y-2">
       <Button type="submit" name="intent" value="create" className="w-full" disabled={busy || !canCreate}>
         {busy && intent === "create" ? "Creating account…" : accountLabel}
-      </Button>
-      <Button type="submit" name="intent" value="code" variant="secondary" className="w-full" disabled={busy || resendWait > 0}>
-        {busy && intent === "code" ? "Sending code…" : resendWait > 0 ? `Send a new code in ${resendWait}s` : "Send a new code"}
       </Button>
       {needAbn ? <p className="text-center text-xs text-muted-foreground">Verify your ABN and confirm the matching name before creating your account.</p> : null}
     </div>

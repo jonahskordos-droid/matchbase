@@ -139,7 +139,7 @@ export function OAuthSignupForm({
         />
       </Field>
       <Button type="submit" name="intent" value="code" variant="secondary" size="sm" disabled={pending || resendWait > 0}>
-        {codeSent ? (resendWait > 0 ? `Send a new code in ${resendWait}s` : "Send a new code") : "Send code"}
+        {codeSent ? (resendWait > 0 ? `Resend verification code in ${resendWait}s` : "Resend verification code") : "Send code"}
       </Button>
     </div>
   ) : (
@@ -243,7 +243,9 @@ export function OAuthSignupForm({
 function useResendCountdown(availableAt?: number) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (!availableAt || availableAt <= Date.now()) return;
+    if (!availableAt) return;
+    setNow(Date.now());
+    if (availableAt <= Date.now()) return;
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
   }, [availableAt]);
