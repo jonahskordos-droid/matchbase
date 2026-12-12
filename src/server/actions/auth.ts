@@ -29,14 +29,17 @@ import {
 import { hashPassword, verifyPassword } from "@/server/auth/password";
 import { ensureSupabasePortalAdmin, isReservedPortalEmail, portalHome } from "@/server/auth/portal-admin";
 import {
+  clearSignupEmailVerified,
   consumeSignupCode,
   discardSignupCode,
   issueSignupCode,
   loadSignupCode,
+  markSignupEmailVerified,
   rememberSignupCode,
   SIGNUP_CODE_RESEND_MS,
   signupCodeError,
   signupCodeResendWait,
+  signupEmailIsVerified,
   syncSignupCode,
   type SignupCodeResult,
 } from "@/server/auth/signup-code";
@@ -68,6 +71,8 @@ export type FormState =
       fieldErrors?: Record<string, string>;
       /** Present after a code is emailed. The code itself is never returned. */
       verification?: { email: string; resendAvailableAt?: number };
+      /** True only after the 6-digit code for verification.email was accepted. */
+      emailVerified?: boolean;
       /** Employer signup: what the ABR said about the ABN. Never includes the ABR GUID. */
       abn?: AbnCheckView;
       /** Google/Apple signup: the typed email already has an account, so the code connects it instead. */
@@ -227,6 +232,7 @@ async function deliverSignupCode(email: string): Promise<
   }
   const limited = await limitSignupCodeRequest(email);
   if (limited) return { ok: false, error: limited, verification: { email } };
+  await clearSignupEmailVerified(email);
   const code = issueSignupCode(email);
   await rememberSignupCode(email);
   const sent = await sendSignupVerificationEmail(email, code);
@@ -289,7 +295,7 @@ export async function candidateSignup(prev: FormState, form: FormData): Promise<
 async function signup(accountType: "employer" | "candidate", _prev: FormState, form: FormData): Promise<FormState> {
   form.set("accountType", accountType);
   const rawIntent = form.get("intent");
-  const intent = rawIntent === "create" ? "create" : rawIntent === "abn" ? "abn" : "code";
+  const intent = rawIntent === "create" ? "create" : rawIntent === "abn" ? "abn" : rawIntent === "confirm" ? "confirm" : "code";
   const emailHint = String(form.get("email") ?? "")
     .trim()
     .toLowerCase();
@@ -297,14 +303,65 @@ async function signup(accountType: "employer" | "candidate", _prev: FormState, f
 
   // Verify ABN can run before email/password — only org + ABN are required.
   if (intent === "abn") {
-    if (accountType !== "employer") return carried ? { verification: carried } : {};
+    const verified = emailHint && (await signupEmailIsVerified(emailHint)) ? { emailVerified: true as const } : {};
+    if (accountType !== "employer") return { ...verified, ...(carried ? { verification: carried } : {}) };
     const abnParsed = readAbnVerifyFields(form);
     if (!abnParsed.success) {
-      return { fieldErrors: toFieldErrors(abnParsed.error), ...(carried ? { verification: carried } : {}), ...(_prev?.abn ? { abn: _prev.abn } : {}) };
+      return { fieldErrors: toFieldErrors(abnParsed.error), ...verified, ...(carried ? { verification: carried } : {}), ...(_prev?.abn ? { abn: _prev.abn } : {}) };
     }
     const checked = await checkAbn(abnParsed.data);
-    if ("error" in checked) return { error: checked.error, ...(carried ? { verification: carried } : {}) };
-    return { abn: checked.view, ...(carried ? { verification: carried } : {}) };
+    if ("error" in checked) return { error: checked.error, ...verified, ...(carried ? { verification: carried } : {}) };
+    return { abn: checked.view, ...verified, ...(carried ? { verification: carried } : {}) };
+  }
+
+  const emailParsed = z.email("Enter a valid email address").max(120).safeParse(emailHint);
+  const knownEmail = emailParsed.success ? emailParsed.data : "";
+  const emailTaken = knownEmail
+    ? isReservedPortalEmail(knownEmail) ||
+      (dataMode() === "supabase" ? await supabaseEmailTaken(knownEmail) : db().users.some((u) => u.email.toLowerCase() === knownEmail))
+    : false;
+
+  if (intent === "code" || intent === "confirm") {
+    if (!emailParsed.success) {
+      return {
+        fieldErrors: { email: emailParsed.error.issues[0]?.message ?? "Enter a valid email address" },
+        ...(carried ? { verification: carried } : {}),
+        ...(_prev?.abn ? { abn: _prev.abn } : {}),
+      };
+    }
+    const email = emailParsed.data;
+    if (emailTaken) {
+      return { fieldErrors: { email: "An account with this email already exists. Try signing in." }, ...(carried ? { verification: carried } : {}), ...(_prev?.abn ? { abn: _prev.abn } : {}) };
+    }
+    if (intent === "code") {
+      let abnView = _prev?.abn;
+      if (accountType === "employer" && String(form.get("abn") ?? "").trim()) {
+        const checked = await checkAbn({
+          abn: String(form.get("abn") ?? ""),
+          organisation: String(form.get("organisation") ?? ""),
+          tradingName: String(form.get("tradingName") ?? "") || undefined,
+        });
+        if (!("error" in checked)) abnView = checked.view;
+      }
+      const delivered = await deliverSignupCode(email);
+      if (!delivered.ok) {
+        return { error: delivered.error, ...(delivered.verification ? { verification: delivered.verification } : {}), ...(abnView ? { abn: abnView } : {}) };
+      }
+      return { verification: delivered.verification, ...(abnView ? { abn: abnView } : {}) };
+    }
+
+    if (!rateLimit(`signup-verify:${email}`, 8, CODE_REQUEST_WINDOW_MS).ok) {
+      return { error: "Too many attempts. Please wait a few minutes and try again.", verification: verificationState(email, _prev), ...(_prev?.abn ? { abn: _prev.abn } : {}) };
+    }
+    const code = normalizeVerificationCode(String(form.get("verificationCode") ?? ""));
+    const formatError = verificationCodeFormatError(code);
+    if (formatError) return { fieldErrors: { verificationCode: formatError }, verification: verificationState(email, _prev), ...(_prev?.abn ? { abn: _prev.abn } : {}) };
+    const check = await takeSignupCode(email, code);
+    if (check !== "ok") {
+      return { fieldErrors: { verificationCode: signupCodeError(check) }, verification: verificationState(email, _prev), ...(_prev?.abn ? { abn: _prev.abn } : {}) };
+    }
+    await markSignupEmailVerified(email);
+    return { emailVerified: true, verification: carried ?? { email, resendAvailableAt: Date.now() }, ...(_prev?.abn ? { abn: _prev.abn } : {}) };
   }
 
   const parsed = readSignupFields(form);
@@ -312,54 +369,30 @@ async function signup(accountType: "employer" | "candidate", _prev: FormState, f
     return {
       fieldErrors: toFieldErrors(parsed.error),
       ...(carried ? { verification: carried } : {}),
+      ...(_prev?.emailVerified && carried ? { emailVerified: true } : {}),
       ...(_prev?.abn ? { abn: _prev.abn } : {}),
     };
   }
 
   const v = parsed.data;
   const employer = v.accountType === "employer";
-  // confirmPassword matched and is dropped here. It is never hashed or stored.
-  const emailTaken =
+  const verified = await signupEmailIsVerified(v.email);
+  if (!verified) {
+    return { error: "Verify your email before creating your account.", ...(carried ? { verification: carried } : {}), ...(_prev?.abn ? { abn: _prev.abn } : {}) };
+  }
+  const takenNow =
     isReservedPortalEmail(v.email) ||
-    (dataMode() === "supabase"
-      ? await supabaseEmailTaken(v.email)
-      : db().users.some((u) => u.email.toLowerCase() === v.email));
-
-  if (intent === "code") {
-    if (emailTaken) return { fieldErrors: { email: "An account with this email already exists. Try signing in." } };
-    let abnView: AbnCheckView | undefined;
-    if (employer) {
-      const checked = await checkAbn(v);
-      if ("error" in checked) return { error: checked.error };
-      abnView = checked.view;
-    }
-    const delivered = await deliverSignupCode(v.email);
-    if (!delivered.ok) {
-      return { error: delivered.error, ...(delivered.verification ? { verification: delivered.verification } : {}), ...(abnView ? { abn: abnView } : {}) };
-    }
-    return { verification: delivered.verification, ...(abnView ? { abn: abnView } : {}) };
+    (dataMode() === "supabase" ? await supabaseEmailTaken(v.email) : db().users.some((u) => u.email.toLowerCase() === v.email));
+  if (takenNow) {
+    return { fieldErrors: { email: "An account with this email already exists. Try signing in." }, emailVerified: true, verification: verificationState(v.email, _prev) };
   }
-
-  if (!rateLimit(`signup-verify:${v.email}`, 8, CODE_REQUEST_WINDOW_MS).ok) {
-    return { error: "Too many attempts. Please wait a few minutes and try again.", verification: verificationState(v.email, _prev) };
-  }
-  if (emailTaken) {
-    return { fieldErrors: { email: "An account with this email already exists. Try signing in." }, verification: verificationState(v.email, _prev) };
-  }
-
-  const code = normalizeVerificationCode(String(form.get("verificationCode") ?? ""));
-  const formatError = verificationCodeFormatError(code);
-  if (formatError) return { fieldErrors: { verificationCode: formatError }, verification: verificationState(v.email, _prev) };
 
   let business: Extract<DecideOutcome, { ok: true }> | undefined;
   if (employer) {
     const decided = await decideBusiness(v, form);
-    if (!decided.ok) return { ...decided.state, verification: verificationState(v.email, _prev) };
+    if (!decided.ok) return { ...decided.state, emailVerified: true, verification: verificationState(v.email, _prev) };
     business = decided.business;
   }
-
-  const check = await takeSignupCode(v.email, code);
-  if (check !== "ok") return { fieldErrors: { verificationCode: signupCodeError(check) }, verification: verificationState(v.email, _prev) };
 
   if (dataMode() === "supabase") {
     try {
@@ -374,17 +407,19 @@ async function signup(accountType: "employer" | "candidate", _prev: FormState, f
         industry: v.industry,
         business,
       });
+      await clearSignupEmailVerified(v.email);
       await startSession(user.id, orgId);
       redirect(v.accountType === "employer" ? await employerWelcomeHome(form) : candidateAfterSignup(form));
     } catch (err) {
       if (isStorageError(err) && err.code === "conflict") {
-        return { fieldErrors: { email: err.message }, verification: verificationState(v.email, _prev) };
+        return { fieldErrors: { email: err.message }, emailVerified: true, verification: verificationState(v.email, _prev) };
       }
       throw err;
     }
   }
 
   const { user, orgId } = createAccount({ ...v, passwordHash: hashPassword(v.password), business });
+  await clearSignupEmailVerified(v.email);
   await startSession(user.id, orgId);
   redirect(v.accountType === "employer" ? await employerWelcomeHome(form) : candidateAfterSignup(form));
 }

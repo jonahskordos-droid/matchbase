@@ -3,7 +3,7 @@
 import { startTransition, useActionState, useEffect, useState } from "react";
 import { useFormStatus } from "react-dom";
 import Link from "next/link";
-import { CircleAlert } from "lucide-react";
+import { CircleAlert, Eye, EyeOff } from "lucide-react";
 import { candidateSignup, employerSignup } from "@/server/actions/auth";
 import { abnFormatError } from "@/lib/abn/format";
 import { normalizeVerificationCode, readSignupFields, toFieldErrors, verificationCodeFormatError } from "@/lib/signup-validation";
@@ -40,13 +40,13 @@ export function SignupForm({
   const biz = useBusinessFields(state?.abn);
 
   const normalizedEmail = email.trim().toLowerCase();
-  const onVerifyStep = Boolean(state?.verification?.resendAvailableAt && state.verification.email === normalizedEmail);
-  const resendAvailableAt = onVerifyStep ? state?.verification?.resendAvailableAt : undefined;
-  const resendWait = useResendCountdown(resendAvailableAt);
+  const codeSent = Boolean(state?.verification?.resendAvailableAt && state.verification.email === normalizedEmail);
+  const emailVerified = Boolean(state?.emailVerified && codeSent);
+  const resendWait = useResendCountdown(codeSent ? state?.verification?.resendAvailableAt : undefined);
 
   const employer = type === "employer";
   const abnReady = !employer || biz.ready;
-  const canCreate = onVerifyStep && abnReady;
+  const canCreate = emailVerified && abnReady;
 
   const fe = { ...(state?.fieldErrors ?? {}) };
   for (const field of dismissedFields) delete fe[field];
@@ -66,12 +66,8 @@ export function SignupForm({
     event.preventDefault();
     const form = event.currentTarget;
     const submitter = (event.nativeEvent as SubmitEvent).submitter;
-    const intent =
-      submitter instanceof HTMLButtonElement && submitter.value === "create"
-        ? "create"
-        : submitter instanceof HTMLButtonElement && submitter.value === "abn"
-          ? "abn"
-          : "code";
+    const submitted = submitter instanceof HTMLButtonElement ? submitter.value : "";
+    const intent = submitted === "create" || submitted === "abn" || submitted === "confirm" ? submitted : "code";
     const data = new FormData(form, submitter instanceof HTMLElement ? submitter : undefined);
 
     let next: Record<string, string> = {};
@@ -81,13 +77,15 @@ export function SignupForm({
         const abnError = abnFormatError(biz.abn);
         if (abnError) next.abn = abnError;
       }
+    } else if (intent === "code") {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) next.email = "Enter a valid email address";
+    } else if (intent === "confirm") {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) next.email = "Enter a valid email address";
+      const codeError = verificationCodeFormatError(normalizeVerificationCode(String(data.get("verificationCode") ?? "")));
+      if (codeError) next.verificationCode = codeError;
     } else {
       const parsed = readSignupFields(data);
       next = parsed.success ? {} : toFieldErrors(parsed.error);
-      if (intent === "create") {
-        const codeError = verificationCodeFormatError(normalizeVerificationCode(String(data.get("verificationCode") ?? "")));
-        if (codeError) next.verificationCode = codeError;
-      }
       if (employer && !biz.ready) {
         next.abnDecision = "Verify your ABN and confirm the matching organisation name first.";
       }
@@ -143,42 +141,11 @@ export function SignupForm({
           aria-invalid={!!fe.email}
         />
       </Field>
-      {onVerifyStep ? null : (
-        <div className="space-y-2">
-          <ReceiveCodeButton pending={pending} />
-          <p className="text-center text-xs text-muted-foreground">Enter your email, then receive a 6-digit code. Nothing is emailed until you click this.</p>
-        </div>
-      )}
-      <Field label="Password" htmlFor="password" error={fe.password} hint="At least 10 characters." required>
-        <Input
-          id="password"
-          name="password"
-          type="password"
-          autoComplete="new-password"
-          value={password}
-          aria-invalid={!!fe.password}
-          onChange={(e) => {
-            setPassword(e.target.value);
-            dismiss("password");
-            dismiss("confirmPassword");
-          }}
-        />
-      </Field>
-      <Field label="Confirm password" htmlFor="confirmPassword" error={fe.confirmPassword} required>
-        <Input
-          id="confirmPassword"
-          name="confirmPassword"
-          type="password"
-          autoComplete="new-password"
-          value={confirmPassword}
-          aria-invalid={!!fe.confirmPassword}
-          onChange={(e) => {
-            setConfirmPassword(e.target.value);
-            dismiss("confirmPassword");
-          }}
-        />
-      </Field>
-      {onVerifyStep ? (
+      {emailVerified ? (
+        <p role="status" className="text-sm text-muted-foreground">
+          Email verified. Choose a password to finish creating your account.
+        </p>
+      ) : codeSent ? (
         <>
           <p role="status" className="text-sm text-muted-foreground">
             We sent a 6-digit code to <span className="font-medium text-foreground">{state?.verification?.email}</span>. It expires in 10 minutes.
@@ -200,9 +167,47 @@ export function SignupForm({
               }}
             />
           </Field>
+          <VerifyCodeButton pending={pending} />
           <ResendCodeButton resendWait={resendWait} pending={pending} />
         </>
+      ) : (
+        <div className="space-y-2">
+          <ReceiveCodeButton pending={pending} />
+          <p className="text-center text-xs text-muted-foreground">Enter your email, then receive a 6-digit code. Nothing is emailed until you click this.</p>
+        </div>
+      )}
+      {emailVerified ? (
+        <>
+          <Field label="Password" htmlFor="password" error={fe.password} hint="At least 10 characters." required>
+            <PasswordInput
+              id="password"
+              name="password"
+              autoComplete="new-password"
+              value={password}
+              aria-invalid={!!fe.password}
+              onChange={(e) => {
+                setPassword(e.target.value);
+                dismiss("password");
+                dismiss("confirmPassword");
+              }}
+            />
+          </Field>
+          <Field label="Confirm password" htmlFor="confirmPassword" error={fe.confirmPassword} required>
+            <PasswordInput
+              id="confirmPassword"
+              name="confirmPassword"
+              autoComplete="new-password"
+              value={confirmPassword}
+              aria-invalid={!!fe.confirmPassword}
+              onChange={(e) => {
+                setConfirmPassword(e.target.value);
+                dismiss("confirmPassword");
+              }}
+            />
+          </Field>
+        </>
       ) : null}
+      {emailVerified ? (
       <div>
         <label className="flex items-start gap-2 text-sm">
           <input
@@ -234,8 +239,9 @@ export function SignupForm({
           </p>
         ) : null}
       </div>
+      ) : null}
       <SignupButtons
-        onVerifyStep={onVerifyStep}
+        emailVerified={emailVerified}
         accountLabel={employer ? "Create employer account" : "Create free profile"}
         pending={pending}
         canCreate={canCreate}
@@ -270,6 +276,34 @@ function ReceiveCodeButton({ pending }: { pending: boolean }) {
   );
 }
 
+function VerifyCodeButton({ pending }: { pending: boolean }) {
+  const status = useFormStatus();
+  const busy = pending || status.pending;
+  const intent = String(status.data?.get("intent") ?? "");
+  return (
+    <Button type="submit" name="intent" value="confirm" className="w-full" disabled={busy}>
+      {busy && intent === "confirm" ? "Checking code…" : "Verify code"}
+    </Button>
+  );
+}
+
+function PasswordInput({ id, ...props }: React.InputHTMLAttributes<HTMLInputElement>) {
+  const [visible, setVisible] = useState(false);
+  return (
+    <div className="relative">
+      <Input id={id} {...props} type={visible ? "text" : "password"} className="pr-10" />
+      <button
+        type="button"
+        className="absolute top-1/2 right-2 -translate-y-1/2 text-muted-foreground"
+        aria-label={visible ? "Hide password" : "Show password"}
+        onClick={() => setVisible((current) => !current)}
+      >
+        {visible ? <EyeOff className="size-4" aria-hidden /> : <Eye className="size-4" aria-hidden />}
+      </button>
+    </div>
+  );
+}
+
 function ResendCodeButton({ resendWait, pending }: { resendWait: number; pending: boolean }) {
   const status = useFormStatus();
   const busy = pending || status.pending;
@@ -283,13 +317,13 @@ function ResendCodeButton({ resendWait, pending }: { resendWait: number; pending
 }
 
 function SignupButtons({
-  onVerifyStep,
+  emailVerified,
   accountLabel,
   pending,
   canCreate,
   needAbn,
 }: {
-  onVerifyStep: boolean;
+  emailVerified: boolean;
   accountLabel: string;
   pending: boolean;
   canCreate: boolean;
@@ -298,9 +332,7 @@ function SignupButtons({
   const status = useFormStatus();
   const busy = pending || status.pending;
   const intent = String(status.data?.get("intent") ?? "");
-  if (!onVerifyStep) {
-    return needAbn ? <p className="text-center text-xs text-muted-foreground">Verify your ABN and confirm the matching name before receiving a code.</p> : null;
-  }
+  if (!emailVerified) return null;
   return (
     <div className="space-y-2">
       <Button type="submit" name="intent" value="create" className="w-full" disabled={busy || !canCreate}>
